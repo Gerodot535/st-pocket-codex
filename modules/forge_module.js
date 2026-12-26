@@ -1,5 +1,5 @@
-import { ICONS, LANGUAGES, renderProceduralCoverSvg } from './themes_and_icons.js?v=1.1.6';
-import { executePcxAiRequest, toBlobDisplayUrl, readImageFileLossless } from './ai_engine.js?v=1.1.6';
+import { ICONS, LANGUAGES, renderProceduralCoverSvg } from './themes_and_icons.js?v=1.1.7';
+import { executePcxAiRequest, toBlobDisplayUrl, readImageFileLossless, uploadDataUrlToServerDisk } from './ai_engine.js?v=1.1.7';
 import {
     FORGE_BOOK_PRESETS,
     formatCleanParagraphs,
@@ -12,7 +12,7 @@ import {
     checkEntrySecondaryKeysInText,
     tUi,
     displayCategoryName,
-} from './presets_and_i18n.js?v=1.1.6';
+} from './presets_and_i18n.js?v=1.1.7';
 
 const FORGE_JSON_SCHEMA = {
     name: 'lorebook_forge_entries',
@@ -174,11 +174,13 @@ function makeStandardWiEntry(uid, item = {}, wiTemplate = null) {
 }
 
 const SAFE_COVER_DATA_URL_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+const SAFE_COVER_PATH_RE = /^(?:\/(?:user|characters|img|scripts|assets|backgrounds|thumbnails)\/[^\s"'<>]+|https?:\/\/[^\s"'<>]+)$/i;
 
 export function sanitizeCoverDataUrl(raw) {
     if (typeof raw !== 'string') return '';
     const trimmed = raw.trim();
     if (!trimmed || trimmed.length > 4_000_000) return '';
+    if (SAFE_COVER_PATH_RE.test(trimmed)) return trimmed;
     return SAFE_COVER_DATA_URL_RE.test(trimmed) ? trimmed.replace(/\s+/g, '') : '';
 }
 
@@ -420,33 +422,98 @@ export function createForgeController(deps) {
         }
     }
 
+    const SHELF_META_CACHE_KEY = 'st_pcx_shelf_meta_v2';
+
+    function readShelfMetaCache() {
+        try {
+            const raw = window.localStorage?.getItem(SHELF_META_CACHE_KEY);
+            return raw ? (JSON.parse(raw) || {}) : {};
+        } catch {
+            return {};
+        }
+    }
+
+    function writeShelfMetaCache(cacheObj) {
+        try {
+            window.localStorage?.setItem(SHELF_META_CACHE_KEY, JSON.stringify(cacheObj || {}));
+        } catch {}
+    }
+
+    function updateBookMetaCacheEntry(fileId, count, coverUrl) {
+        if (!fileId) return;
+        const cache = readShelfMetaCache();
+        const prev = cache[fileId] || {};
+        const safeCover = sanitizeCoverDataUrl(coverUrl);
+        cache[fileId] = {
+            count: Number.isFinite(Number(count)) ? Number(count) : prev.count,
+            // Only cache lightweight disk paths in localStorage (never raw base64!)
+            cover: (safeCover && !safeCover.startsWith('data:image/')) ? safeCover : (prev.cover || ''),
+            ts: Date.now(),
+        };
+        writeShelfMetaCache(cache);
+    }
+
     let hydratingCounts = false;
     async function hydrateBookCountsInBackground(booksList) {
+        const list = Array.isArray(booksList) ? booksList : [];
+        if (!list.length) return;
+
+        // 1. Instant zero-network hydration from lightweight localStorage cache
+        const metaCache = readShelfMetaCache();
+        for (const b of list) {
+            const cached = metaCache[b.file_id];
+            if (cached && typeof cached === 'object') {
+                if (state.bookCounts[b.file_id] === undefined && Number.isFinite(Number(cached.count))) {
+                    state.bookCounts[b.file_id] = Number(cached.count);
+                }
+                if (cached.cover && (!b.extensions || !b.extensions.pocket_codex_cover)) {
+                    b.extensions = b.extensions || {};
+                    b.extensions.pocket_codex_cover = cached.cover;
+                }
+            }
+        }
+
         if (hydratingCounts) return;
-        const missing = (booksList || []).filter(b => state.bookCounts[b.file_id] === undefined);
+        const missing = list.filter(b => state.bookCounts[b.file_id] === undefined || (b.extensions?.pocket_codex_cover && String(b.extensions.pocket_codex_cover).startsWith('data:image/')));
         if (!missing.length) return;
+
         hydratingCounts = true;
         let anyChanged = false;
         try {
-            const chunkSize = 6;
-            for (let i = 0; i < missing.length; i += chunkSize) {
-                const batch = missing.slice(i, i + chunkSize);
-                await Promise.all(batch.map(async (b) => {
-                    try {
-                        const data = await loadBookData(b.file_id);
-                        state.bookCounts[b.file_id] = Object.keys(data.entries || {}).length;
-                        const safeCover = sanitizeCoverDataUrl(data.extensions?.pocket_codex_cover);
-                        if (safeCover && (!b.extensions || !b.extensions.pocket_codex_cover)) {
-                            b.extensions = b.extensions || {};
-                            b.extensions.pocket_codex_cover = safeCover;
+            // Sequential gentle background pass (1 book at a time + event-loop yield) so UI NEVER stutters!
+            for (const b of missing) {
+                await new Promise(r => setTimeout(r, 45));
+                try {
+                    const data = await loadBookData(b.file_id);
+                    const cnt = Object.keys(data.entries || {}).length;
+                    state.bookCounts[b.file_id] = cnt;
+                    let safeCover = sanitizeCoverDataUrl(data.extensions?.pocket_codex_cover);
+                    // Auto-migrate legacy inline base64 lorebook covers to ST server disk!
+                    if (safeCover && safeCover.startsWith('data:image/') && safeCover.length > 512) {
+                        const diskUrl = await uploadDataUrlToServerDisk(safeCover, {
+                            stApi,
+                            folder: 'PocketCodex',
+                            filenameBase: `lorebook_${b.file_id}`,
+                        });
+                        if (diskUrl && !diskUrl.startsWith('data:image/')) {
+                            safeCover = diskUrl;
+                            await mutateBookAtomically(b.file_id, (fresh) => {
+                                fresh.extensions = fresh.extensions || {};
+                                fresh.extensions.pocket_codex_cover = diskUrl;
+                            }).catch(() => {});
                         }
-                        anyChanged = true;
-                    } catch {}
-                }));
+                    }
+                    if (safeCover) {
+                        b.extensions = b.extensions || {};
+                        b.extensions.pocket_codex_cover = safeCover;
+                    }
+                    updateBookMetaCacheEntry(b.file_id, cnt, safeCover);
+                    anyChanged = true;
+                } catch {}
             }
-            if (anyChanged && state.screen === 'shelf') {
+            if (anyChanged && (state.screen === 'shelf' || state.screen === 'create_hub')) {
                 const activeEl = document.activeElement;
-                if (!activeEl || activeEl.id !== 'pcx-fg-shelf-search') {
+                if (!activeEl || (activeEl.tagName !== 'INPUT' && activeEl.tagName !== 'TEXTAREA')) {
                     requestRender({ preserveBodyScroll: true });
                 }
             }
@@ -520,13 +587,28 @@ export function createForgeController(deps) {
     async function saveBookData(fileId, data, { refreshList = false } = {}) {
         const isNewBookFile = refreshList || !state.books.some(b => b.file_id === fileId);
         const payload = normalizeLoadedEntries(JSON.parse(JSON.stringify(data)));
+        let finalCover = '';
         if (payload.extensions && Object.prototype.hasOwnProperty.call(payload.extensions, 'pocket_codex_cover')) {
-            const safeCover = sanitizeCoverDataUrl(payload.extensions.pocket_codex_cover);
-            if (safeCover) payload.extensions.pocket_codex_cover = safeCover;
-            else delete payload.extensions.pocket_codex_cover;
+            let safeCover = sanitizeCoverDataUrl(payload.extensions.pocket_codex_cover);
+            if (safeCover && safeCover.startsWith('data:image/') && safeCover.length > 512) {
+                const diskUrl = await uploadDataUrlToServerDisk(safeCover, {
+                    stApi,
+                    folder: 'PocketCodex',
+                    filenameBase: `lorebook_${fileId}`,
+                });
+                if (diskUrl) safeCover = sanitizeCoverDataUrl(diskUrl) || safeCover;
+            }
+            if (safeCover) {
+                payload.extensions.pocket_codex_cover = safeCover;
+                finalCover = safeCover;
+            } else {
+                delete payload.extensions.pocket_codex_cover;
+            }
         }
         const saved = await stApi.saveWorldInfoBook(fileId, payload);
-        state.bookCounts[fileId] = Object.keys(saved.entries || {}).length;
+        const cnt = Object.keys(saved.entries || {}).length;
+        state.bookCounts[fileId] = cnt;
+        updateBookMetaCacheEntry(fileId, cnt, finalCover || saved?.extensions?.pocket_codex_cover || '');
         state.saveError = '';
         if (isNewBookFile) await stApi.refreshWorldInfoUI();
         return saved;
@@ -860,145 +942,6 @@ export function createForgeController(deps) {
                 <button type="button" class="pcx-bind-pill ${isChat ? 'pcx-on' : ''}" data-fg-scope="shelf_chat" data-fg-book="${escapeHtml(fileId)}" title="${tUi(uiLang, 'Подключить к чату', 'Attach to chat')}">${tUi(uiLang, 'Чат', 'Chat')}</button>
             </div>
             ${(mb.installed && mb.enabled && chatOpen) ? `<div class="pcx-mb-pill-row"><button type="button" class="pcx-bind-pill ${isMbTarget ? 'pcx-on' : ''}" data-fg-scope="memory" data-fg-book="${escapeHtml(fileId)}" title="${escapeHtml(mbTitle)}">${ICONS.memory}<span>${isMbTarget ? tUi(uiLang, 'Приёмник Memory Books', 'Memory Books Target') : 'Memory Books'}</span></button></div>` : ''}`;
-    }
-
-    function isSingleCharOpen() {
-        const c = stApi.ctx;
-        return Boolean(!c.groupId && c.characterId !== undefined && c.characterId !== null && c.characterId !== '');
-    }
-
-    function captureContextAnchor() {
-        const c = stApi.ctx || {};
-        const chatId = String(c.getCurrentChatId?.() ?? c.chatId ?? '');
-        const charId = c.characterId !== undefined && c.characterId !== null ? String(c.characterId) : '';
-        const groupId = c.groupId ? String(c.groupId) : '';
-        const chatMetaRef = stApi.chatMetadata || null;
-        const storeRef = typeof getActiveStore === 'function' ? getActiveStore() : null;
-        return {
-            isChatOpen: Boolean(stApi.isChatOpen()),
-            chatId,
-            charId,
-            groupId,
-            chatMetaRef,
-            storeRef,
-        };
-    }
-
-    function isSameContextAnchor(anchor) {
-        if (!anchor) return true;
-        const now = captureContextAnchor();
-        if (anchor.isChatOpen !== now.isChatOpen) return false;
-        if (anchor.chatId !== now.chatId) return false;
-        if (anchor.charId !== now.charId) return false;
-        if (anchor.groupId !== now.groupId) return false;
-        if (anchor.chatMetaRef && now.chatMetaRef && anchor.chatMetaRef !== now.chatMetaRef) return false;
-        if (anchor.storeRef && now.storeRef && anchor.storeRef !== now.storeRef) return false;
-        return true;
-    }
-
-    async function applyBindingScope(fileId, scope, expectedAnchor = null) {
-        if (!fileId || scope === 'none') return true;
-        if (expectedAnchor && (scope === 'chat' || scope === 'char') && !isSameContextAnchor(expectedAnchor)) {
-            return false;
-        }
-        if (scope === 'global') {
-            const globals = stApi.getGlobalLorebooks?.() || [];
-            if (!globals.includes(fileId)) await stApi.toggleGlobalLorebook?.(fileId);
-        } else if (scope === 'chat') {
-            if (!getChatBoundBooks().includes(fileId)) {
-                await toggleBindBookToChat(fileId);
-            }
-        } else if (scope === 'char') {
-            if (isSingleCharOpen() && stApi.getCharLorebook?.() !== fileId) {
-                await stApi.toggleCharLorebook?.(fileId);
-            }
-        }
-        return true;
-    }
-
-    function scanEntryAgainstRecentChat(ent, bookId = state.activeBookId) {
-        const uiLang = ensureSettings().uiLang || 'ru';
-        const inLastPrompt = Boolean(bookId && stApi.wasWiEntryActivated?.(bookId, ent.uid));
-        if (ent.disable) return { live: false, inLastPrompt: false, hitKeys: [], label: tUi(uiLang, 'Страница выключена тумблером', 'Muted via toggle') };
-        if (ent.constant) {
-            return {
-                live: true,
-                inLastPrompt,
-                hitKeys: [],
-                label: inLastPrompt
-                    ? tUi(uiLang, 'Постоянно • Попала в последний промпт', 'Constant • Sent in last prompt')
-                    : tUi(uiLang, 'Постоянно: всегда готова к отправке', 'Constant: always active when book is bound'),
-            };
-        }
-        if (ent.vectorized && (!Array.isArray(ent.key) || ent.key.length === 0)) {
-            return {
-                live: inLastPrompt,
-                inLastPrompt,
-                hitKeys: [],
-                label: inLastPrompt
-                    ? tUi(uiLang, 'Вектор • Попала в последний промпт', 'Vector • Sent in last prompt')
-                    : tUi(uiLang, 'Вектор: активируется по смыслу (Vector Storage)', 'Vector: activates via semantic similarity'),
-            };
-        }
-        const keys = Array.isArray(ent.key) ? ent.key.map(k => String(k).trim()).filter(Boolean) : [];
-        if (!keys.length) return { live: false, inLastPrompt: false, hitKeys: [], label: tUi(uiLang, 'Нет ключевых слов — добавь ключи или выбери «Постоянно»', 'No trigger keys — add keys or switch to Constant') };
-        if (!stApi.isChatOpen()) return { live: false, inLastPrompt: false, hitKeys: [], label: tUi(uiLang, 'Ждёт упоминания ключей в чате', 'Waiting for trigger keys in chat') };
-
-        const wiMod = stApi.worldInfoMod;
-        const depth = Math.max(1, Number(ent.scanDepth ?? wiMod?.world_info_depth ?? 2) || 2);
-        const includeNames = wiMod?.world_info_include_names !== false;
-        const wholeWords = (ent.matchWholeWords !== null && ent.matchWholeWords !== undefined)
-            ? Boolean(ent.matchWholeWords)
-            : (wiMod?.world_info_match_whole_words !== undefined ? Boolean(wiMod.world_info_match_whole_words) : true);
-        const caseSens = (ent.caseSensitive !== null && ent.caseSensitive !== undefined)
-            ? Boolean(ent.caseSensitive)
-            : Boolean(wiMod?.world_info_case_sensitive);
-
-        const chatArr = Array.isArray(stApi.ctx?.chat) ? stApi.ctx.chat : [];
-        const recent = chatArr.filter(m => m && !m.is_system && typeof m.mes === 'string').slice(-depth);
-        if (!recent.length) return { live: inLastPrompt, inLastPrompt, hitKeys: [], label: tUi(uiLang, `Спит (сканирует последние ${depth} сообщ.)`, `Idle (scans last ${depth} msgs)`) };
-
-        const rawHaystack = recent.map(m => includeNames && m.name ? `${m.name}: ${m.mes}` : m.mes).join('\n');
-        const lowHaystack = rawHaystack.toLowerCase();
-        const participantNames = [stApi.ctx?.name1, stApi.ctx?.name2].filter(Boolean).map(n => String(n).toLowerCase());
-        const hitKeys = [];
-        let matchedParticipantName = false;
-
-        for (const k of keys) {
-            if (matchTriggerKeyInText(lowHaystack, rawHaystack, k, wholeWords, caseSens)) {
-                hitKeys.push(k);
-                if (includeNames && participantNames.includes(k.toLowerCase())) matchedParticipantName = true;
-            }
-        }
-
-        const secOk = checkEntrySecondaryKeysInText(lowHaystack, rawHaystack, ent, wholeWords, caseSens);
-        if (hitKeys.length > 0 && secOk) {
-            const warnName = matchedParticipantName ? tUi(uiLang, ' (имя участника чата)', ' (matches participant name)') : '';
-            const prefix = inLastPrompt
-                ? tUi(uiLang, 'В последнем промпте • ключ: ', 'In last prompt • key: ')
-                : tUi(uiLang, 'Ключ замечен в чате: ', 'Key noticed in chat: ');
-            return {
-                live: true,
-                inLastPrompt,
-                hitKeys,
-                label: `${prefix}${hitKeys.slice(0, 3).join(', ')}${warnName}`,
-            };
-        }
-        if (inLastPrompt) {
-            return {
-                live: true,
-                inLastPrompt: true,
-                hitKeys,
-                label: tUi(uiLang, 'Попала в последний промпт (по рекурсии / sticky)', 'Sent in last prompt (via recursion / sticky)'),
-            };
-        }
-        return { live: false, inLastPrompt: false, hitKeys: [], label: tUi(uiLang, `Спит — ждёт ключ в последних ${depth} сообщ.`, `Idle — waiting for key in last ${depth} msgs`) };
-    }
-
-    function isMemoryBooksEntry(ent) {
-        if (!ent || typeof ent !== 'object') return false;
-        if (ent.stmemorybooks === true || ent.STMB_chatId || ent.STMB_canonicalLorebook) return true;
-        return /^\[?\s*memory\s*#?\d+/i.test(String(ent.comment || ''));
     }
 
     function openEntryEditor({ bookId, uid = null, initialTab = 'manual', bookData = null }) {
@@ -2788,7 +2731,7 @@ export function createForgeController(deps) {
         win.querySelector('#pcx-fg-newcover-pick')?.addEventListener('click', () => win.querySelector('#pcx-fg-newcover-input')?.click());
         win.querySelector('#pcx-fg-newcover-input')?.addEventListener('change', async e => {
             const f = e.target.files?.[0]; if (!f) return;
-            try { state.newBookCover = (await readImageFileLossless(f)).dataUrl; requestRender(); } catch (err) { window.alert(err?.message || String(err)); }
+            try { state.newBookCover = (await readImageFileLossless(f, { stApi, folder: 'PocketCodex' })).dataUrl; requestRender(); } catch (err) { window.alert(err?.message || String(err)); }
         });
         win.querySelector('#pcx-fg-shelf-search')?.addEventListener('input', e => {
             state.shelfQuery = e.target.value;
@@ -2964,7 +2907,7 @@ export function createForgeController(deps) {
         win.querySelector('#pcx-fg-shelf-cover-in')?.addEventListener('change', async e => {
             const f = e.target.files?.[0]; if (!f || !coverTargetBookId) return;
             try {
-                const att = await readImageFileLossless(f);
+                const att = await readImageFileLossless(f, { stApi, folder: 'PocketCodex' });
                 const safeCover = sanitizeCoverDataUrl(att.dataUrl);
                 if (!safeCover) throw new Error('Неподдерживаемый формат обложки (разрешены локальные PNG, JPEG, WebP и GIF).');
                 await mutateBookAtomically(coverTargetBookId, (fresh) => {

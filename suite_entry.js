@@ -1,7 +1,7 @@
-import { THEMES, LANGUAGES, HELP_TIPS, HELP_TIPS_EN, ICONS, THEME_CRESTS, SUITE_CSS, renderProceduralCoverSvg } from './modules/themes_and_icons.js?v=1.1.6';
-import { CODEX_PROMPT_PRESETS, FORGE_BOOK_PRESETS, formatCleanParagraphs, isSchemaUnsupportedError, unwrapAndParseModelJson, UI_DICT, tUi, displayCategoryName } from './modules/presets_and_i18n.js?v=1.1.6';
-import { createForgeController, sanitizeCoverDataUrl } from './modules/forge_module.js?v=1.1.6';
-import { executePcxAiRequest, lastPcxAiDiagnostics, toBlobDisplayUrl, readImageFileLossless } from './modules/ai_engine.js?v=1.1.6';
+import { THEMES, LANGUAGES, HELP_TIPS, HELP_TIPS_EN, ICONS, THEME_CRESTS, SUITE_CSS, renderProceduralCoverSvg } from './modules/themes_and_icons.js?v=1.1.7';
+import { CODEX_PROMPT_PRESETS, FORGE_BOOK_PRESETS, formatCleanParagraphs, isSchemaUnsupportedError, unwrapAndParseModelJson, UI_DICT, tUi, displayCategoryName } from './modules/presets_and_i18n.js?v=1.1.7';
+import { createForgeController, sanitizeCoverDataUrl } from './modules/forge_module.js?v=1.1.7';
+import { executePcxAiRequest, lastPcxAiDiagnostics, toBlobDisplayUrl, readImageFileLossless, uploadDataUrlToServerDisk } from './modules/ai_engine.js?v=1.1.7';
 
 const MODULE_NAME = 'st_pocket_codex';
 const PROMPT_KEY_PREFIX = 'st_pcx_slot_';
@@ -712,9 +712,104 @@ function ensureSettings() {
     if (typeof s.gmSystemPrompt === 'string' && s.gmSystemPrompt.includes(LEGACY_GM_PROMPT_SNIPPET)) {
         s.gmSystemPrompt = DEFAULT_GM_SYSTEM_PROMPT;
     }
+    // Auto-diet: strip obsolete pre-v1.1 keys so settings.json stays feather-light
+    let strippedLegacy = false;
+    for (const obsoleteKey of ['globalStore', 'activeScope', 'fabPos', 'showFab', 'injectPosition', 'injectDepth', 'injectRole', 'injectTemplate', 'replaceAuthorsNote', 'injectInterval', 'aiMode', 'aiUseChatContext', 'injectFormat']) {
+        if (Object.prototype.hasOwnProperty.call(s, obsoleteKey)) {
+            delete s[obsoleteKey];
+            strippedLegacy = true;
+        }
+    }
+    if (s.collapsedForgeEntries && typeof s.collapsedForgeEntries === 'object') {
+        const bookKeys = Object.keys(s.collapsedForgeEntries);
+        if (bookKeys.length > 40) {
+            for (const oldBookKey of bookKeys.slice(0, bookKeys.length - 40)) {
+                delete s.collapsedForgeEntries[oldBookKey];
+                strippedLegacy = true;
+            }
+        }
+    }
     if (!s.globalData || typeof s.globalData !== 'object') s.globalData = JSON.parse(JSON.stringify(DEFAULT_SETTINGS.globalData));
     else normalizeStore(s.globalData);
+    if (strippedLegacy) {
+        try { stApi.saveSettings(); } catch {}
+    }
     return s;
+}
+
+let mediaDietRunning = false;
+async function runPocketCodexMediaDiet() {
+    if (mediaDietRunning) return;
+    mediaDietRunning = true;
+    try {
+        const s = ensureSettings();
+        let settingsChanged = false;
+        let chatMetaChanged = false;
+
+        if (typeof s.globalNotebookCover === 'string' && s.globalNotebookCover.startsWith('data:image/') && s.globalNotebookCover.length > 512) {
+            const diskUrl = await uploadDataUrlToServerDisk(s.globalNotebookCover, {
+                stApi,
+                folder: 'PocketCodex',
+                filenameBase: 'global_notebook_cover',
+            });
+            if (diskUrl && !diskUrl.startsWith('data:image/')) {
+                s.globalNotebookCover = diskUrl;
+                settingsChanged = true;
+            }
+        }
+
+        const migrateStoreAttachments = async (store, prefix) => {
+            if (!store || !Array.isArray(store.notes)) return false;
+            let changed = false;
+            for (const note of store.notes) {
+                if (!Array.isArray(note?.attachments)) continue;
+                for (const att of note.attachments) {
+                    if (att && att.kind === 'image' && typeof att.dataUrl === 'string' && att.dataUrl.startsWith('data:image/') && att.dataUrl.length > 512) {
+                        const diskUrl = await uploadDataUrlToServerDisk(att.dataUrl, {
+                            stApi,
+                            folder: 'PocketCodex',
+                            filenameBase: `${prefix}_${att.name || 'att'}`,
+                        });
+                        if (diskUrl && !diskUrl.startsWith('data:image/')) {
+                            att.dataUrl = diskUrl;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            return changed;
+        };
+
+        if (await migrateStoreAttachments(s.globalData, 'glob')) {
+            settingsChanged = true;
+        }
+
+        if (stApi.isChatOpen() && stApi.chatMetadata) {
+            const meta = stApi.chatMetadata;
+            if (typeof meta.pcx_notebook_cover === 'string' && meta.pcx_notebook_cover.startsWith('data:image/') && meta.pcx_notebook_cover.length > 512) {
+                const diskUrl = await uploadDataUrlToServerDisk(meta.pcx_notebook_cover, {
+                    stApi,
+                    folder: 'PocketCodex',
+                    filenameBase: 'chat_notebook_cover',
+                });
+                if (diskUrl && !diskUrl.startsWith('data:image/')) {
+                    meta.pcx_notebook_cover = diskUrl;
+                    chatMetaChanged = true;
+                }
+            }
+            const chatStore = meta[MODULE_NAME];
+            if (chatStore && await migrateStoreAttachments(chatStore, 'chat')) {
+                chatMetaChanged = true;
+            }
+        }
+
+        if (settingsChanged) stApi.saveSettings();
+        if (chatMetaChanged) await stApi.saveMetadata();
+    } catch (err) {
+        console.warn('[PocketCodex] Media diet warning:', err);
+    } finally {
+        mediaDietRunning = false;
+    }
 }
 
 function getAllCodexPresets() {
@@ -3249,7 +3344,7 @@ function bindMainWindowEvents(win, s, store, currentCat, chatOpen) {
         const f = e.target.files?.[0];
         if (!f) return;
         try {
-            const att = await readImageFileLossless(f);
+            const att = await readImageFileLossless(f, { stApi, folder: 'PocketCodex' });
             const safe = sanitizeCoverDataUrl(att.dataUrl);
             if (!safe) throw new Error('Неподдерживаемый формат обложки.');
             if (uiState.notebookCoverTarget === 'chat' && stApi.isChatOpen() && stApi.chatMetadata) {
@@ -3432,7 +3527,7 @@ function bindMainWindowEvents(win, s, store, currentCat, chatOpen) {
         if (!Array.isArray(uiState.draftAttachments)) uiState.draftAttachments = [];
         for (const f of files) {
             try {
-                uiState.draftAttachments.push(f.type.startsWith('image/') ? await readImageFileLossless(f) : await readTextAttachment(f));
+                uiState.draftAttachments.push(f.type.startsWith('image/') ? await readImageFileLossless(f, { stApi, folder: 'PocketCodex' }) : await readTextAttachment(f));
             } catch (err) { window.alert(err?.message); }
         }
         renderModal({ preserveBodyScroll: true });
@@ -3797,6 +3892,7 @@ jQuery(async () => {
     });
     mountUI();
     stApi.registerMacro('notebook', () => buildMacroNotebookText());
+    setTimeout(() => { runPocketCodexMediaDiet(); }, 1800);
 
     // External launcher integration (e.g. from NexusMatch Forge with character definitions)
     window.addEventListener('pcx:open-forge', (ev) => {
@@ -3906,6 +4002,7 @@ jQuery(async () => {
                     lastActivatedWiKeys.clear();
                     resetEditDrafts();
                     forgeCtrl?.resetTransientState?.();
+                    setTimeout(() => { runPocketCodexMediaDiet(); }, 900);
                 }
                 updateExtensionPrompt();
                 const dlg = document.getElementById('pcx-dialog');

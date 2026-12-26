@@ -1,6 +1,6 @@
 import { isSchemaUnsupportedError } from './presets_and_i18n.js';
 
-// Lossless in-memory Blob URL cache so multi-hundred-KB Base64 covers & attachments
+// Lossless in-memory Blob URL cache so any residual Base64 covers & attachments
 // are NEVER re-parsed by innerHTML on re-renders (eliminates browser lag & click-jank).
 const dataUrlToBlobUrlCache = new Map();
 
@@ -43,8 +43,72 @@ export function toBlobDisplayUrl(src) {
     }
 }
 
-// Lossless file -> DataURL reader (zero recompression / zero quality loss for covers & photos)
-export function readImageFileLossless(file) {
+const MIME_TO_IMAGE_EXT = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/webp': 'webp',
+    'image/gif': 'gif',
+};
+
+function getRequestHeadersFallback(stApi) {
+    if (typeof stApi?.getRequestHeaders === 'function') {
+        return stApi.getRequestHeaders();
+    }
+    if (typeof stApi?.ctx?.getRequestHeaders === 'function') {
+        return stApi.ctx.getRequestHeaders();
+    }
+    return { 'Content-Type': 'application/json' };
+}
+
+// Uploads a data:image/*;base64,... string onto SillyTavern's server disk (/api/images/upload)
+// with zero recompression, returning a tiny "/user/images/..." path so settings.json, chat jsonl
+// and lorebook JSON files never bloat with megabytes of raw base64.
+export async function uploadDataUrlToServerDisk(dataUrl, { stApi = null, folder = 'PocketCodex', filenameBase = 'pcx_media' } = {}) {
+    if (!dataUrl || typeof dataUrl !== 'string') return '';
+    const trimmed = dataUrl.trim();
+    if (!trimmed.startsWith('data:image/')) return trimmed;
+    const m = trimmed.match(/^data:(image\/(?:png|jpe?g|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (!m) return trimmed;
+    const mime = m[1].toLowerCase();
+    const rawBase64 = m[2].replace(/\s+/g, '');
+    const format = MIME_TO_IMAGE_EXT[mime] || 'png';
+    const safeFolder = String(folder || 'PocketCodex').replace(/[^a-zA-Z0-9_-]/g, '_') || 'PocketCodex';
+    const safeBase = String(filenameBase || 'pcx_media').replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40) || 'pcx_media';
+    const filename = `${safeBase}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, 25000);
+    try {
+        const headers = getRequestHeadersFallback(stApi);
+        const res = await fetch('/api/images/upload', {
+            method: 'POST',
+            headers: { ...headers, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                image: rawBase64,
+                format,
+                ch_name: safeFolder,
+                filename,
+            }),
+            signal: ctrl.signal,
+        });
+        if (res.ok) {
+            const json = await res.json();
+            if (json?.path) {
+                const p = String(json.path).trim();
+                return (p.startsWith('/') || /^https?:\/\//i.test(p)) ? p : `/${p}`;
+            }
+        }
+    } catch {
+        // Fallback to original dataUrl only if offline / server upload unavailable
+    } finally {
+        clearTimeout(timer);
+    }
+    return trimmed;
+}
+
+// Lossless file -> server-disk URL reader (zero quality loss, zero config bloat!)
+export function readImageFileLossless(file, opts = {}) {
     return new Promise((resolve, reject) => {
         if (!file) {
             reject(new Error('Файл изображения не выбран.'));
@@ -56,18 +120,23 @@ export function readImageFileLossless(file) {
         }
         const reader = new FileReader();
         reader.onerror = () => reject(new Error('Не удалось прочитать изображение.'));
-        reader.onload = () => {
-            const dataUrl = String(reader.result || '');
-            if (!dataUrl.startsWith('data:image/')) {
+        reader.onload = async () => {
+            const rawDataUrl = String(reader.result || '');
+            if (!rawDataUrl.startsWith('data:image/')) {
                 reject(new Error('Неподдерживаемый формат изображения.'));
                 return;
             }
+            const storedUrl = await uploadDataUrlToServerDisk(rawDataUrl, {
+                stApi: opts?.stApi || null,
+                folder: opts?.folder || 'PocketCodex',
+                filenameBase: file.name || 'pcx_image',
+            });
             resolve({
                 id: 'att_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
                 kind: 'image',
                 name: file.name || 'image.png',
                 mime: file.type || 'image/png',
-                dataUrl,
+                dataUrl: storedUrl || rawDataUrl,
                 includeInPrompt: false,
             });
         };
@@ -314,25 +383,24 @@ export async function executePcxAiRequest({
     lastPcxAiDiagnostics.responsePreview = 'Ожидание ответа...';
 
     try {
-        let rawResult;
-        if (cleanProfileId) {
-            const service = stApi.connectionService;
-            if (!service || typeof service.sendRequest !== 'function') {
-                throw new Error('Сервис профилей подключения SillyTavern недоступен. Выберите «[ Текущее подключение ]».');
-            }
-            if (transportMode === 'preset' && Array.isArray(messagesArray) && messagesArray.length > 0) {
-                // Send full preset-aligned array (preserving assistant roles & '\n' toggles!)
-                rawResult = await service.sendRequest(
-                    cleanProfileId,
-                    messagesArray,
-                    maxTokens,
-                    { stream: false, extractData: true, includePreset: false, includeInstruct: false },
-                );
-            } else {
+        const rawResult = await (async () => {
+            if (cleanProfileId) {
+                const service = stApi.connectionService;
+                if (!service || typeof service.sendRequest !== 'function') {
+                    throw new Error('Сервис профилей подключения SillyTavern недоступен. Выберите «[ Текущее подключение ]».');
+                }
+                if (transportMode === 'preset' && Array.isArray(messagesArray) && messagesArray.length > 0) {
+                    return await service.sendRequest(
+                        cleanProfileId,
+                        messagesArray,
+                        maxTokens,
+                        { stream: false, extractData: true, includePreset: false, includeInstruct: false },
+                    );
+                }
                 const payload = [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }];
                 if (jsonSchema) {
                     try {
-                        rawResult = await service.sendRequest(
+                        return await service.sendRequest(
                             cleanProfileId,
                             payload,
                             maxTokens,
@@ -341,54 +409,52 @@ export async function executePcxAiRequest({
                         );
                     } catch (err) {
                         if (!isSchemaUnsupportedError(err)) throw err;
-                        rawResult = await service.sendRequest(
+                        return await service.sendRequest(
                             cleanProfileId,
                             payload,
                             maxTokens,
                             { stream: false, extractData: true, includePreset: false, includeInstruct: false },
                         );
                     }
-                } else {
-                    rawResult = await service.sendRequest(
-                        cleanProfileId,
-                        payload,
-                        maxTokens,
-                        { stream: false, extractData: true, includePreset: false, includeInstruct: false },
-                    );
                 }
+                return await service.sendRequest(
+                    cleanProfileId,
+                    payload,
+                    maxTokens,
+                    { stream: false, extractData: true, includePreset: false, includeInstruct: false },
+                );
             }
-        } else if (transportMode === 'preset') {
-            const rawDataFn = ctx.generateRawData;
-            const rawFn = ctx.generateRaw;
-            if (isChatCompletion && Array.isArray(messagesArray) && messagesArray.length > 0) {
-                if (typeof rawDataFn === 'function') {
-                    const data = await rawDataFn({
-                        prompt: messagesArray,
-                        api: activeApi,
-                        systemPrompt: '',
-                        prefill: '',
-                        instructOverride: false,
-                        quietToLoud: false,
-                    });
-                    rawResult = extractResponseString(ctx, data);
-                } else if (typeof rawFn === 'function') {
-                    rawResult = await rawFn({
-                        prompt: messagesArray,
-                        api: activeApi,
-                        systemPrompt: '',
-                        prefill: '',
-                        instructOverride: false,
-                        quietToLoud: false,
-                    });
-                } else {
-                    rawResult = await stApi.generateWithSchemaFallback(systemPrompt, userPrompt, null);
+            if (transportMode === 'preset') {
+                const rawDataFn = ctx.generateRawData;
+                const rawFn = ctx.generateRaw;
+                if (isChatCompletion && Array.isArray(messagesArray) && messagesArray.length > 0) {
+                    if (typeof rawDataFn === 'function') {
+                        const data = await rawDataFn({
+                            prompt: messagesArray,
+                            api: activeApi,
+                            systemPrompt: '',
+                            prefill: '',
+                            instructOverride: false,
+                            quietToLoud: false,
+                        });
+                        return extractResponseString(ctx, data);
+                    }
+                    if (typeof rawFn === 'function') {
+                        return await rawFn({
+                            prompt: messagesArray,
+                            api: activeApi,
+                            systemPrompt: '',
+                            prefill: '',
+                            instructOverride: false,
+                            quietToLoud: false,
+                        });
+                    }
+                    return await stApi.generateWithSchemaFallback(systemPrompt, userPrompt, null);
                 }
-            } else {
-                // Text Completion API: pass combined user + start_reply_with prefill
                 const combinedUser = presetCorrection ? `${userPrompt}\n\n${presetCorrection}` : userPrompt;
                 const tcPrefill = String(ctx?.textCompletionSettings?.start_reply_with || '');
                 if (typeof rawFn === 'function') {
-                    rawResult = await rawFn({
+                    return await rawFn({
                         prompt: combinedUser,
                         api: activeApi,
                         systemPrompt,
@@ -396,13 +462,11 @@ export async function executePcxAiRequest({
                         instructOverride: false,
                         quietToLoud: false,
                     });
-                } else {
-                    rawResult = await stApi.generateWithSchemaFallback(systemPrompt, combinedUser, null);
                 }
+                return await stApi.generateWithSchemaFallback(systemPrompt, combinedUser, null);
             }
-        } else {
-            rawResult = await stApi.generateWithSchemaFallback(systemPrompt, userPrompt, jsonSchema);
-        }
+            return await stApi.generateWithSchemaFallback(systemPrompt, userPrompt, jsonSchema);
+        })();
 
         lastPcxAiDiagnostics.finishedAt = Date.now();
         lastPcxAiDiagnostics.ok = true;

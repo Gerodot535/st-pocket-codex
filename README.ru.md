@@ -2,11 +2,11 @@
 
 ![Pocket Codex & Forge Banner](assets/hero-banner.jpg)
 
-# Pocket Codex & Forge `[BETA v1.0.6]`
+# Pocket Codex & Forge `[BETA v1.1.7]`
 
 **Двухкрылый Кодекс Автора и Кузница Лорбуков для SillyTavern — созданный для комфортной работы и на телефонах, и на ПК.**
 
-[**English Documentation (EN)**](README.md) · [**Русская документация**](README.ru.md)
+[**English Documentation (EN)**](README.md) · [**Русская документация**](README.ru.md) · [**История изменений**](CHANGELOG.md)
 
 </div>
 
