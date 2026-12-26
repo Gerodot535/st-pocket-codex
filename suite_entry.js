@@ -42,6 +42,7 @@ const DEFAULT_SETTINGS = {
     showTooltips: true,
     includeGlobalWithChat: true,
     aiTransportMode: 'preset', // 'preset' (through ST active preset preserving assistant & '\n') | 'direct' (JSON schema)
+    enableStreaming: true,
     presetCorrectionPrompt: '',
     aiProfileId: '',
     aiLang: 'Русский',
@@ -1756,6 +1757,14 @@ function renderSubModal() {
                     </label>
                 ` : ''}
 
+                <div class="pcx-actions pcx-between pcx-surface" style="padding:10px 12px;background:var(--paper);">
+                    <div>
+                        <strong style="font-size:0.84rem;display:block;">${tUi(uiLang, 'Потоковый ответ ИИ (стриминг)', 'Stream AI Responses')}</strong>
+                        <small>${tUi(uiLang, 'Отдельная галочка только для Кодекса (настройку чата Таверны не меняет)', 'Independent streaming toggle for Codex (Tavern chat untouched)')}</small>
+                    </div>
+                    <button type="button" class="pcx-sq-switch" id="pcx-sub-stream-sw" role="switch" aria-checked="${s.enableStreaming !== false}"><span></span></button>
+                </div>
+
                 <div class="pcx-field">
                     <span>${tUi(uiLang, 'Тема оформления (13 палитр + Синхронизация с Таверной)', 'Visual Theme (13 Palettes + Tavern Sync)')}</span>
                     <div class="pcx-theme-grid-2col">
@@ -1814,6 +1823,12 @@ function renderSubModal() {
             renderModal({ preserveBodyScroll: true });
             renderSubModal();
         }));
+        subDlg.querySelector('#pcx-sub-stream-sw')?.addEventListener('click', () => {
+            s.enableStreaming = s.enableStreaming === false;
+            saveAll();
+            renderModal({ preserveBodyScroll: true });
+            renderSubModal();
+        });
         subDlg.querySelector('#pcx-sub-tips-sw')?.addEventListener('click', () => {
             s.showTooltips = s.showTooltips === false;
             uiState.openTipId = null;

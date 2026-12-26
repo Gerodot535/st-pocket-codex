@@ -234,7 +234,7 @@ export function buildPresetAlignedMessages(
     const finalUserTask = `${sysFocalBlock}${userTaskContent}\n\n${correctionClean}`;
 
     if (systemPrompt) {
-        messages.push({ role: 'system', content: systemPrompt });
+        messages.push({ role: 'system', content: systemPrompt, _pcxOwn: true });
         pushTrace('PCX_SYS', 'system', 'Pocket Codex System Prompt', systemPrompt);
     }
 
@@ -266,7 +266,7 @@ export function buildPresetAlignedMessages(
             if (built) pushResolved('BEFORE_CHAT', built);
         }
         for (const b of depthBeforeTask) pushResolved('DEPTH_BEFORE', b);
-        messages.push({ role: 'user', content: finalUserTask });
+        messages.push({ role: 'user', content: finalUserTask, _pcxOwn: true });
         pushTrace('CHAT_TASK', 'user', 'Задание Pocket Codex (на месте Chat History)', finalUserTask);
         for (const b of depthZeroAfterTask) pushResolved('DEPTH_0_AFTER', b);
     } else {
@@ -279,7 +279,7 @@ export function buildPresetAlignedMessages(
         }
         for (const b of depthBeforeTask) pushResolved('DEPTH_BEFORE', b);
 
-        messages.push({ role: 'user', content: finalUserTask });
+        messages.push({ role: 'user', content: finalUserTask, _pcxOwn: true });
         pushTrace('CHAT_TASK', 'user', 'Задание Pocket Codex (на месте Chat History)', finalUserTask);
 
         for (const b of depthZeroAfterTask) pushResolved('DEPTH_0_AFTER', b);
@@ -324,6 +324,35 @@ export const lastPcxAiDiagnostics = {
     presetCorrection: '',
     responsePreview: '',
 };
+
+let cachedPcxOpenAiMod = undefined;
+async function loadPcxOpenAiMod() {
+    if (cachedPcxOpenAiMod !== undefined) return cachedPcxOpenAiMod;
+    if (typeof window === 'undefined') { cachedPcxOpenAiMod = null; return null; }
+    try { cachedPcxOpenAiMod = await import('/scripts/openai.js'); } catch { cachedPcxOpenAiMod = null; }
+    return cachedPcxOpenAiMod;
+}
+
+function sanitizePcxChatPayload(payload, liveOai = {}) {
+    if (!payload || typeof payload !== 'object') return payload;
+    if (Array.isArray(payload.stop) && payload.stop.length === 0) delete payload.stop;
+    const src = String(payload.chat_completion_source || liveOai.chat_completion_source || 'openai').trim().toLowerCase();
+    const TOP_K_OK = new Set(['claude', 'openrouter', 'makersuite', 'vertexai', 'cohere', 'perplexity', 'electronhub', 'chutes', 'workers_ai', 'nanogpt']);
+    if (!TOP_K_OK.has(src) && payload.top_k !== undefined) delete payload.top_k;
+    Object.keys(payload).forEach((k) => { if (payload[k] === undefined) delete payload[k]; });
+    return payload;
+}
+
+async function consumePcxStreamOrData(ctx, res) {
+    if (typeof res === 'function') {
+        let streamedText = '';
+        for await (const chunk of res()) {
+            if (typeof chunk?.text === 'string') streamedText = chunk.text;
+        }
+        return streamedText;
+    }
+    return extractResponseString(ctx, res);
+}
 
 function extractResponseString(ctx, raw) {
     if (typeof raw === 'string') return raw;
@@ -383,47 +412,123 @@ export async function executePcxAiRequest({
     lastPcxAiDiagnostics.responsePreview = 'Ожидание ответа...';
 
     try {
+        const useStream = settings?.enableStreaming !== false;
         const rawResult = await (async () => {
             if (cleanProfileId) {
                 const service = stApi.connectionService;
                 if (!service || typeof service.sendRequest !== 'function') {
                     throw new Error('Сервис профилей подключения SillyTavern недоступен. Выберите «[ Текущее подключение ]».');
                 }
+                const runProf = async (msgs, schemaOverride = null) => {
+                    try {
+                        const out = await service.sendRequest(
+                            cleanProfileId,
+                            msgs,
+                            maxTokens,
+                            { stream: useStream, extractData: true, includePreset: false, includeInstruct: false },
+                            schemaOverride ? { json_schema: schemaOverride } : {},
+                        );
+                        return await consumePcxStreamOrData(ctx, out);
+                    } catch (e) {
+                        if (useStream) {
+                            const outFallback = await service.sendRequest(
+                                cleanProfileId,
+                                msgs,
+                                maxTokens,
+                                { stream: false, extractData: true, includePreset: false, includeInstruct: false },
+                                schemaOverride ? { json_schema: schemaOverride } : {},
+                            );
+                            return await consumePcxStreamOrData(ctx, outFallback);
+                        }
+                        throw e;
+                    }
+                };
                 if (transportMode === 'preset' && Array.isArray(messagesArray) && messagesArray.length > 0) {
-                    return await service.sendRequest(
-                        cleanProfileId,
-                        messagesArray,
-                        maxTokens,
-                        { stream: false, extractData: true, includePreset: false, includeInstruct: false },
-                    );
+                    return await runProf(messagesArray, null);
                 }
                 const payload = [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }];
                 if (jsonSchema) {
                     try {
-                        return await service.sendRequest(
-                            cleanProfileId,
-                            payload,
-                            maxTokens,
-                            { stream: false, extractData: true, includePreset: false, includeInstruct: false },
-                            { json_schema: jsonSchema },
-                        );
+                        return await runProf(payload, jsonSchema);
                     } catch (err) {
                         if (!isSchemaUnsupportedError(err)) throw err;
-                        return await service.sendRequest(
-                            cleanProfileId,
-                            payload,
-                            maxTokens,
-                            { stream: false, extractData: true, includePreset: false, includeInstruct: false },
-                        );
+                        return await runProf(payload, null);
                     }
                 }
-                return await service.sendRequest(
-                    cleanProfileId,
-                    payload,
-                    maxTokens,
-                    { stream: false, extractData: true, includePreset: false, includeInstruct: false },
-                );
+                return await runProf(payload, null);
             }
+
+            const ccs = ctx?.ChatCompletionService;
+            if (isChatCompletion && ccs && typeof ccs.sendRequest === 'function') {
+                const oai = ctx?.chatCompletionSettings || {};
+                const subParams = typeof ctx?.substituteParams === 'function'
+                    ? (str) => String(ctx.substituteParams(String(str ?? '')) ?? '')
+                    : (str) => String(str ?? '');
+                const finalMessages = (transportMode === 'preset' && Array.isArray(messagesArray) && messagesArray.length > 0)
+                    ? messagesArray.map((m) => ({
+                        role: m.role,
+                        content: m._pcxOwn ? String(m.content ?? '') : subParams(String(m.content ?? '')),
+                        ...(m.name ? { name: m.name } : {}),
+                    }))
+                    : [
+                        ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+                        { role: 'user', content: userPrompt },
+                    ];
+
+                const sendLiveCcs = async (schemaObj, streamFlag) => {
+                    const oaiMod = await loadPcxOpenAiMod();
+                    const liveSettings = oaiMod?.oai_settings || oai || {};
+                    const liveMax = Number(oai.openai_max_tokens) || Number(liveSettings.openai_max_tokens) || maxTokens;
+                    let reqData;
+                    if (typeof oaiMod?.createGenerationParameters === 'function') {
+                        const modelToUse = typeof oaiMod.getChatCompletionModel === 'function'
+                            ? oaiMod.getChatCompletionModel(liveSettings)
+                            : undefined;
+                        const built = await oaiMod.createGenerationParameters(
+                            liveSettings,
+                            modelToUse,
+                            streamFlag ? 'normal' : 'quiet',
+                            finalMessages,
+                            { jsonSchema: schemaObj || null },
+                        );
+                        reqData = { ...(built?.generate_data || {}) };
+                    } else {
+                        reqData = {
+                            messages: finalMessages,
+                            stream: streamFlag,
+                            chat_completion_source: oai.chat_completion_source || 'openai',
+                            max_tokens: liveMax,
+                            temperature: Number.isFinite(Number(oai.temp_openai)) ? Number(oai.temp_openai) : 1,
+                        };
+                    }
+                    reqData.messages = finalMessages;
+                    reqData.stream = Boolean(streamFlag);
+                    delete reqData.n;
+                    if (schemaObj) reqData.json_schema = schemaObj;
+                    else { delete reqData.json_schema; delete reqData.response_format; }
+                    sanitizePcxChatPayload(reqData, liveSettings);
+                    if (typeof ccs.createRequestData === 'function') {
+                        reqData = ccs.createRequestData(reqData);
+                        sanitizePcxChatPayload(reqData, liveSettings);
+                    }
+                    const resp = await ccs.sendRequest(reqData, false);
+                    return await consumePcxStreamOrData(ctx, resp);
+                };
+
+                const activeSchema = transportMode === 'direct' ? jsonSchema : null;
+                try {
+                    return await sendLiveCcs(activeSchema, useStream);
+                } catch (err) {
+                    if (activeSchema && isSchemaUnsupportedError(err)) {
+                        return await sendLiveCcs(null, useStream);
+                    }
+                    if (useStream && activeSchema) {
+                        return await sendLiveCcs(activeSchema, false);
+                    }
+                    throw err;
+                }
+            }
+
             if (transportMode === 'preset') {
                 const rawDataFn = ctx.generateRawData;
                 const rawFn = ctx.generateRaw;
@@ -437,7 +542,7 @@ export async function executePcxAiRequest({
                             instructOverride: false,
                             quietToLoud: false,
                         });
-                        return extractResponseString(ctx, data);
+                        return await consumePcxStreamOrData(ctx, data);
                     }
                     if (typeof rawFn === 'function') {
                         return await rawFn({
